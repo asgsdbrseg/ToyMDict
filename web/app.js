@@ -109,6 +109,12 @@ function setContent(dictDataArray) {
     var container = document.getElementById('contentArea');
     container.innerHTML = '';
 
+    // 上一次内容留下的滚动观察器先断开，避免重复搜索时累积
+    if (window._contentObserver) {
+        try { window._contentObserver.disconnect(); } catch (e) {}
+        window._contentObserver = null;
+    }
+
     // 消息处理器按 iframe id 查找，幂等，只需注册一次
     if (!window._iframeMsgHandler) {
         window._iframeMsgHandler = function (event) {
@@ -125,7 +131,22 @@ function setContent(dictDataArray) {
         window.addEventListener('message', window._iframeMsgHandler);
     }
 
-    (dictDataArray || []).forEach(function (item, index) {
+    // 一个词在同一本词典里可能有数百个同名条目（实测「城关镇」有 349 条）。
+    // 之前一次性建 349 个 <details> + 349 个 <iframe>，虽然 iframe 的 src 延迟
+    // 赋值，但在 WebView2 里创建数百个 iframe DOM 节点本身就足以卡住首屏。
+    // 现在做两层懒加载：
+    //   1) 列表先只渲染前 BATCH 条，滚动到底部再自动追加（IntersectionObserver），
+    //      不支持时降级为「加载更多」按钮；
+    //   2) 每条的 <iframe> 不在建 DOM 时创建，只在用户展开该 <details> 时创建。
+    // 首屏 DOM 从约 1400 个节点降到约 40 个，iframe 只有默认展开的 1 个。
+    var items = dictDataArray || [];
+    var BATCH = 20;
+    var rendered = 0;
+    var sentinel = null;
+    var observer = null;
+    var autoMore = (typeof IntersectionObserver !== 'undefined');
+
+    function makeBlock(item, index) {
         var details = document.createElement('details');
         details.className = 'dict-block';
         if (index === 0) details.open = true;
@@ -137,31 +158,80 @@ function setContent(dictDataArray) {
 
         var wrapper = document.createElement('div');
         wrapper.style.cssText = 'padding: 0; margin: 0;';
-
-        var iframe = document.createElement('iframe');
-        var iframeId = 'dict-iframe-' + index;
-        iframe.id = iframeId;
-        iframe.style.cssText = 'width: 100%; border: none; height: 0px; overflow: hidden !important;';
-        iframe.setAttribute('frameborder', '0');
-        iframe.setAttribute('scrolling', 'no');
-        // 不启用 sandbox：allow-scripts + allow-same-origin 组合可被 iframe 自行
-        // 解除，不加 allow-same-origin 又会让 @font-face 字体加载失败、且
-        // postMessage 的 origin 变成 "null" 导致父窗口校验失效。这里以父窗口
-        // 的 origin 校验作为隔离手段，CSP/sandbox 留待后续专项处理。
-        iframe.src = item.url;
-
-        wrapper.appendChild(iframe);
         details.appendChild(wrapper);
 
+        var loaded = false;
+        function loadIframe() {
+            if (loaded) return;
+            loaded = true;
+            var iframe = document.createElement('iframe');
+            var iframeId = 'dict-iframe-' + index;
+            iframe.id = iframeId;
+            iframe.style.cssText = 'width: 100%; border: none; height: 0px; overflow: hidden !important;';
+            iframe.setAttribute('frameborder', '0');
+            iframe.setAttribute('scrolling', 'no');
+            // 不启用 sandbox：allow-scripts + allow-same-origin 组合可被 iframe 自行
+            // 解除，不加 allow-same-origin 又会让 @font-face 字体加载失败、且
+            // postMessage 的 origin 变成 "null" 导致父窗口校验失效。这里以父窗口
+            // 的 origin 校验作为隔离手段，CSP/sandbox 留待后续专项处理。
+            iframe.src = item.url;
+            wrapper.appendChild(iframe);
+            setTimeout(function () {
+                try { iframe.contentWindow.postMessage('calcHeight', '*'); } catch (e) {}
+            }, 100);
+        }
+
+        // 展开时才创建 iframe；脚本设置 open 不触发 toggle，首个由 renderBatch 显式加载。
+        details._loadIframe = loadIframe;
         details.addEventListener('toggle', function () {
-            if (details.open) {
-                setTimeout(function () {
-                    try { iframe.contentWindow.postMessage('calcHeight', '*'); } catch (e) {}
-                }, 100);
-            }
+            if (details.open) loadIframe();
         });
-        container.appendChild(details);
-    });
+        return details;
+    }
+
+    function stopWatching() {
+        if (observer) { try { observer.disconnect(); } catch (e) {} observer = null; }
+        if (window._contentObserver) window._contentObserver = null;
+        if (sentinel) sentinel.style.display = 'none';
+    }
+
+    function renderBatch() {
+        if (rendered >= items.length) { stopWatching(); return; }
+        var end = Math.min(rendered + BATCH, items.length);
+        var frag = document.createDocumentFragment();
+        var first = null;
+        for (var i = rendered; i < end; i++) {
+            var block = makeBlock(items[i], i);
+            frag.appendChild(block);
+            if (i === 0) first = block;
+        }
+        if (sentinel && sentinel.parentNode === container) {
+            container.insertBefore(frag, sentinel);
+        } else {
+            container.appendChild(frag);
+            sentinel = document.createElement('div');
+            container.appendChild(sentinel);
+            if (autoMore) {
+                sentinel.style.cssText = 'height: 1px;';
+                observer = window._contentObserver = new IntersectionObserver(function (entries) {
+                    if (entries.length && entries[0].isIntersecting) renderBatch();
+                }, { rootMargin: '200px' });
+                observer.observe(sentinel);
+            } else {
+                sentinel.style.cssText = 'padding: 10px; text-align: center; color: #888; cursor: pointer;';
+                sentinel.onclick = renderBatch;
+            }
+        }
+        rendered = end;
+        if (first) first._loadIframe();
+        if (rendered >= items.length) {
+            stopWatching();
+        } else if (!autoMore && sentinel) {
+            sentinel.textContent = '加载更多（剩余 ' + (items.length - rendered) + ' 条）';
+        }
+    }
+
+    renderBatch();
 }
 
 function showEntry(index) {
@@ -505,9 +575,9 @@ function openAdvancedSearch() {
     }
     pywebview.api.get_advanced_search_dicts().then(function (dicts) {
         _advState.dicts = dicts || [];
-        // 默认全不选；切换分组后新出现的词典也默认不勾选，已有勾选状态保留
+        // 默认全选；切换分组后新出现的词典也默认勾选，已有勾选状态保留
         _advState.dicts.forEach(function (d) {
-            if (!(d.id in _advState.selected)) _advState.selected[d.id] = false;
+            if (!(d.id in _advState.selected)) _advState.selected[d.id] = true;
         });
         renderAdvDicts();
         updateAdvSelectedCount();
@@ -623,7 +693,7 @@ function clearAdvancedResults(expanded) {
     var first = document.createElement('div');
     first.textContent = '高级搜索中… 正在扫描词典';
     var expr = document.createElement('div');
-    expr.style.cssText = 'opacity:.8;';
+    expr.style.cssText = 'font-size:12px;opacity:.8;';
     expr.textContent = '实际表达式：' + (expanded || '');
     var stop = document.createElement('span');
     stop.className = 'adv-stop';
